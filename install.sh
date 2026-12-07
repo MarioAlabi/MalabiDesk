@@ -236,7 +236,7 @@ install_dependencies() {
   elif command -v pacman >/dev/null 2>&1; then
     log "Detectado Arch / CachyOS / pacman. Instalando dependencias base..."
     local base_pkgs=(
-      python-pyside6
+      pyside6
       qt6-tools
       ttf-jetbrains-mono
       xdg-user-dirs
