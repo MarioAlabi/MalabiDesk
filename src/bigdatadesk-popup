@@ -95,6 +95,7 @@ THEMES: list[tuple[str, str]] = [
     ("kanagawa", "Kanagawa"),
     ("nord", "Nord"),
     ("catppuccin", "Catppuccin"),
+    ("rose-pine", "Rosé Pine"),
     ("matte-black", "Matte Black (Rojo)"),
     ("jade-horse", "Jade Horse"),
     ("everforest", "Everforest"),
@@ -109,6 +110,7 @@ ACCENTS: list[tuple[str, str]] = [
     ("#7d82d9", "Índigo"),
     ("#ff1e38", "Rojo Neón"),
     ("#8bcbb1", "Verde Jade"),
+    ("#ebbcba", "Rosé Pine"),
     ("#e68e0d", "Ámbar"),
 ]
 
@@ -145,7 +147,11 @@ def resolve_video_dir() -> str:
 
 VIDEO_DIR = resolve_video_dir()
 VIDEO_OPT_DIR = os.path.join(VIDEO_DIR, "Optimizadas")
-STATIC_DIR = os.path.expanduser("~/.local/share/wallpapers/Fondos")
+STATIC_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+    "wallpapers",
+    "Fondos",
+)
 
 
 def run_gd(*args: str) -> str:
@@ -182,6 +188,13 @@ class QuickPopup(QWidget):
             | Qt.WindowType.WindowCloseButtonHint
         )
         self.setFixedWidth(470)
+        for path in (
+            VIDEO_DIR,
+            os.path.join(VIDEO_DIR, "Vertical"),
+            STATIC_DIR,
+            os.path.join(STATIC_DIR, "Vertical"),
+        ):
+            os.makedirs(path, exist_ok=True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
@@ -269,10 +282,10 @@ class QuickPopup(QWidget):
         dir_row = QHBoxLayout()
         btn_vid_dir = QPushButton("Carpeta de videos")
         btn_vid_dir.setIcon(QIcon.fromTheme("folder-videos"))
-        btn_vid_dir.clicked.connect(lambda: subprocess.Popen(["xdg-open", VIDEO_DIR]))
+        btn_vid_dir.clicked.connect(lambda: self._open_dir(VIDEO_DIR))
         btn_stat_dir = QPushButton("Carpeta de estáticos")
         btn_stat_dir.setIcon(QIcon.fromTheme("folder-pictures"))
-        btn_stat_dir.clicked.connect(lambda: subprocess.Popen(["xdg-open", STATIC_DIR]))
+        btn_stat_dir.clicked.connect(lambda: self._open_dir(STATIC_DIR))
         dir_row.addWidget(btn_vid_dir)
         dir_row.addWidget(btn_stat_dir)
         wp_layout.addLayout(dir_row)
@@ -361,6 +374,23 @@ class QuickPopup(QWidget):
         self.dyn_mon_combo.activated.connect(self._on_dyn_mon_selected)
         theme_form.addRow(self.dyn_mon_label, self.dyn_mon_combo)
 
+        self._radius_timer = QTimer(self)
+        self._radius_timer.setSingleShot(True)
+        self._radius_timer.setInterval(120)
+        self._radius_timer.timeout.connect(self._commit_corner_radius)
+
+        radius_row = QHBoxLayout()
+        self.radius_slider = JumpSlider(0, 20)
+        self.radius_slider.setToolTip("Radio de las esquinas de las ventanas (0–20 px) en Darkly y Better Blur DX")
+        self.radius_slider.valueChanged.connect(self._on_corner_radius_changed)
+        self.radius_slider.sliderReleased.connect(self._commit_corner_radius)
+        self.radius_val = QLabel("8 px")
+        self.radius_val.setMinimumWidth(42)
+        self.radius_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        radius_row.addWidget(self.radius_slider)
+        radius_row.addWidget(self.radius_val)
+        theme_form.addRow("Esquinas:", radius_row)
+
         btn_reload_colors = QPushButton("Recargar colores")
         btn_reload_colors.setIcon(QIcon.fromTheme("view-refresh"))
         btn_reload_colors.setToolTip("Re-extraer los colores del fondo de origen y reaplicar")
@@ -387,7 +417,7 @@ class QuickPopup(QWidget):
             self.tr_btns[tid] = btn
             tr_row.addWidget(btn)
         btn_reset = QPushButton("Por defecto")
-        btn_reset.setToolTip("Restaurar Opacidad 90%, Desenfoque 14/15 y editores protegidos")
+        btn_reset.setToolTip("Restaurar Opacidad 90%, Desenfoque 14/15, Esquinas 8 px y editores protegidos")
         btn_reset.clicked.connect(lambda: self._exec("reset"))
         tr_row.addWidget(btn_reset)
         glass_layout.addLayout(tr_row)
@@ -638,6 +668,19 @@ class QuickPopup(QWidget):
         self._blur_timer.stop()
         run_gd("blur", str(self.blur_slider.value()))
 
+    def _on_corner_radius_changed(self, value: int) -> None:
+        self.radius_val.setText(f"{value} px")
+        if not self.radius_slider.isSliderDown():
+            self._radius_timer.start()
+
+    def _commit_corner_radius(self) -> None:
+        self._radius_timer.stop()
+        run_gd("corner-radius", str(self.radius_slider.value()))
+
+    def _open_dir(self, path: str) -> None:
+        os.makedirs(os.path.join(path, "Vertical"), exist_ok=True)
+        subprocess.Popen(["xdg-open", path])
+
     def _on_rot_toggled(self, checked: bool) -> None:
         self.rot_spin.setEnabled(checked)
         self.rot_apply.setEnabled(checked)
@@ -653,8 +696,10 @@ class QuickPopup(QWidget):
         self._exec("use-optimized", "on" if checked else "off")
 
     def _open_opt_dir(self) -> None:
-        target = VIDEO_OPT_DIR if os.path.isdir(VIDEO_OPT_DIR) else VIDEO_DIR
-        subprocess.Popen(["xdg-open", target])
+        if os.path.isdir(VIDEO_OPT_DIR):
+            subprocess.Popen(["xdg-open", VIDEO_OPT_DIR])
+        else:
+            self._open_dir(VIDEO_DIR)
 
     def _on_optimize_videos(self) -> None:
         if self._opt_proc is not None:
@@ -869,6 +914,13 @@ class QuickPopup(QWidget):
             self.blur_slider.setValue(blur)
             self.blur_slider.blockSignals(False)
             self.blur_val.setText(f"{blur}/15")
+
+        corner_radius = max(0, min(20, int(st.get("corner_radius", 8))))
+        if not self.radius_slider.isSliderDown() and not self._radius_timer.isActive():
+            self.radius_slider.blockSignals(True)
+            self.radius_slider.setValue(corner_radius)
+            self.radius_slider.blockSignals(False)
+            self.radius_val.setText(f"{corner_radius} px")
 
         protect_on = bool(st.get("protect_text", True))
         self.protect_check.blockSignals(True)

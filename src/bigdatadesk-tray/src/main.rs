@@ -183,6 +183,7 @@ impl ksni::Tray for BigDataDeskTray {
                 label: "Abrir carpeta de videos".into(),
                 icon_name: "folder-videos".into(),
                 activate: Box::new(|this: &mut Self| {
+                    let _ = fs::create_dir_all(format!("{}/Vertical", &this.video_dir));
                     let _ = Command::new("xdg-open").arg(&this.video_dir).spawn();
                 }),
                 ..Default::default()
@@ -192,6 +193,7 @@ impl ksni::Tray for BigDataDeskTray {
                 label: "Abrir carpeta de estáticos".into(),
                 icon_name: "folder-pictures".into(),
                 activate: Box::new(|this: &mut Self| {
+                    let _ = fs::create_dir_all(format!("{}/Vertical", &this.static_dir));
                     let _ = Command::new("xdg-open").arg(&this.static_dir).spawn();
                 }),
                 ..Default::default()
@@ -215,10 +217,16 @@ fn main() {
     };
 
     let home = env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let data_home = env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("{}/.local/share", home));
     let bin_path = format!("{}/.local/bin/bigdatadesk", home);
     let popup_path = format!("{}/.local/bin/bigdatadesk-popup", home);
     let video_dir = resolve_video_dir(&home);
-    let static_dir = format!("{}/.local/share/wallpapers/Fondos", home);
+    let static_dir = format!("{}/wallpapers/Fondos", data_home);
+    let _ = fs::create_dir_all(format!("{}/Vertical", &video_dir));
+    let _ = fs::create_dir_all(format!("{}/Vertical", &static_dir));
     let state = query_state(&bin_path);
 
     let tray = BigDataDeskTray {

@@ -43,12 +43,24 @@ def resolve_video_dir() -> str:
     return os.path.join(home, "Videos", "Fondos")
 
 
+def resolve_static_dir() -> str:
+    """Resolve user's Fondos static wallpaper directory under XDG_DATA_HOME."""
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(data_home, "wallpapers", "Fondos")
+
+
 VIDEO_DIR = resolve_video_dir()
 VIDEO_VERT_DIR = os.path.join(VIDEO_DIR, "Vertical")
 VIDEO_OPT_DIR = os.path.join(VIDEO_DIR, "Optimizadas")
 VIDEO_OPT_VERT_DIR = os.path.join(VIDEO_OPT_DIR, "Vertical")
-STATIC_DIR = os.path.expanduser("~/.local/share/wallpapers/Fondos")
+STATIC_DIR = resolve_static_dir()
 STATIC_VERT_DIR = os.path.join(STATIC_DIR, "Vertical")
+
+
+def ensure_media_dirs() -> None:
+    """Create user video and static wallpaper directories (and Vertical/) if missing."""
+    for path in (VIDEO_DIR, VIDEO_VERT_DIR, STATIC_DIR, STATIC_VERT_DIR):
+        os.makedirs(path, exist_ok=True)
 
 THEMES: dict[str, dict[str, str]] = {
     "tokyo-night": {
@@ -84,6 +96,13 @@ THEMES: dict[str, dict[str, str]] = {
         "scheme": "BigDataDeskCatppuccin",
         "ptyxis": "BigDataDesk Catppuccin",
         "accent": "#89b4fa",
+        "wallpaper_subdir": "catppuccin",
+    },
+    "rose-pine": {
+        "label": "Rosé Pine",
+        "scheme": "BigDataDeskRosePine",
+        "ptyxis": "BigDataDesk Rose Pine",
+        "accent": "#ebbcba",
         "wallpaper_subdir": "catppuccin",
     },
     "matte-black": {
@@ -232,7 +251,127 @@ VIDEO_EXTENSIONS = (
     ".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi",
     ".ts", ".m2ts", ".mts", ".flv", ".wmv", ".mpg", ".mpeg", ".ogv", ".3gp", ".vob",
 )
-STATIC_EXTENSIONS = (".webp", ".png", ".jpg", ".jpeg", ".bmp", ".avif")
+STATIC_EXTENSIONS = (".webp", ".png", ".jpg", ".jpeg", ".bmp", ".avif", ".jxl")
+_DIM_NAME_RE = re.compile(r"^(\d+)x(\d+)\.")
+
+
+def discover_system_wallpaper_dirs() -> list[str]:
+    """Discover system & Plasma static wallpaper directories across Fedora, CachyOS/Arch, Ubuntu, etc."""
+    candidates: list[str] = []
+
+    applets_rc = os.path.expanduser("~/.config/plasma-org.kde.plasma.desktop-appletsrc")
+    if os.path.isfile(applets_rc):
+        try:
+            with open(applets_rc, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("SlidePaths="):
+                        raw_paths = line.split("=", 1)[1].strip()
+                        for entry in raw_paths.split(","):
+                            entry = os.path.expanduser(entry.strip())
+                            if entry:
+                                candidates.append(entry)
+        except OSError:
+            pass
+
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    candidates.append(os.path.join(data_home, "wallpapers"))
+
+    try:
+        res = subprocess.run(["xdg-user-dir", "PICTURES"], capture_output=True, text=True)
+        xdg_pics = res.stdout.strip()
+        if xdg_pics and os.path.abspath(xdg_pics) != os.path.abspath(os.path.expanduser("~")):
+            candidates.append(os.path.join(xdg_pics, "Fondos"))
+    except OSError:
+        pass
+
+    xdg_data_dirs = [
+        p for p in os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":") if p
+    ]
+    for base in xdg_data_dirs:
+        candidates.append(os.path.join(base, "wallpapers"))
+        candidates.append(os.path.join(base, "backgrounds"))
+
+    for fallback in (
+        "/usr/share/wallpapers",
+        "/usr/share/backgrounds",
+        "/usr/local/share/wallpapers",
+        "/usr/local/share/backgrounds",
+    ):
+        candidates.append(fallback)
+
+    seen: set[str] = set()
+    dirs: list[str] = []
+    static_real = os.path.realpath(STATIC_DIR)
+    for cand in candidates:
+        if not os.path.isdir(cand):
+            continue
+        real = os.path.realpath(cand)
+        if real == static_real or real in seen:
+            continue
+        seen.add(real)
+        dirs.append(cand)
+    return dirs
+
+
+def _pick_kpackage_image(images_dir: str, vertical: bool) -> str | None:
+    """Pick the best-matching resolution image inside a KDE wallpaper KPackage contents/images/ dir."""
+    if not os.path.isdir(images_dir):
+        return None
+    sized: list[tuple[int, int, str]] = []
+    unsized: list[str] = []
+    for entry in os.scandir(images_dir):
+        if not entry.is_file() or not entry.name.lower().endswith(STATIC_EXTENSIONS):
+            continue
+        m = _DIM_NAME_RE.match(entry.name)
+        if m:
+            sized.append((int(m.group(1)), int(m.group(2)), entry.path))
+        else:
+            unsized.append(entry.path)
+
+    if sized:
+        pool = [t for t in sized if (t[1] > t[0] if vertical else t[0] >= t[1])]
+        if not pool:
+            return None
+        best = max(pool, key=lambda t: t[0] * t[1])
+        return best[2]
+    return sorted(unsized)[0] if (unsized and not vertical) else None
+
+
+def _collect_system_wallpapers(vertical: bool = False) -> list[str]:
+    """Collect deduplicated static wallpapers from discovered system/Plasma directories."""
+    files: list[str] = []
+    seen_real: set[str] = set()
+    static_real = os.path.realpath(STATIC_DIR)
+
+    def add_path(path: str) -> None:
+        real = os.path.realpath(path)
+        if real not in seen_real and os.path.isfile(path):
+            seen_real.add(real)
+            files.append(path)
+
+    for root in discover_system_wallpaper_dirs():
+        for dirpath, dirnames, filenames in os.walk(root):
+            if os.path.realpath(dirpath) == static_real:
+                dirnames[:] = []
+                continue
+
+            images_dir = os.path.join(dirpath, "contents", "images")
+            if os.path.isdir(images_dir):
+                chosen = _pick_kpackage_image(images_dir, vertical=vertical)
+                if chosen:
+                    add_path(chosen)
+                dirnames[:] = []
+                continue
+
+            if vertical and os.path.basename(dirpath) != "Vertical":
+                continue
+
+            for name in sorted(filenames):
+                if name.lower().startswith("screenshot."):
+                    continue
+                if name.lower().endswith(STATIC_EXTENSIONS):
+                    add_path(os.path.join(dirpath, name))
+    return sorted(files)
 
 
 def list_videos(vertical: bool = False, optimized: bool = False) -> list[str]:
@@ -240,6 +379,7 @@ def list_videos(vertical: bool = False, optimized: bool = False) -> list[str]:
         folder = VIDEO_OPT_VERT_DIR if vertical else VIDEO_OPT_DIR
     else:
         folder = VIDEO_VERT_DIR if vertical else VIDEO_DIR
+        os.makedirs(folder, exist_ok=True)
     if not os.path.isdir(folder):
         return []
     files: list[str] = []
@@ -250,9 +390,8 @@ def list_videos(vertical: bool = False, optimized: bool = False) -> list[str]:
 
 
 def list_static_wallpapers(vertical: bool = False) -> list[str]:
+    os.makedirs(STATIC_VERT_DIR if vertical else STATIC_DIR, exist_ok=True)
     folder = STATIC_VERT_DIR if vertical else STATIC_DIR
-    if not os.path.isdir(folder):
-        return []
     vert_prefix = os.path.abspath(STATIC_VERT_DIR) + os.sep
     files: list[str] = []
     for root_dir, _dirs, filenames in os.walk(folder):
@@ -261,7 +400,17 @@ def list_static_wallpapers(vertical: bool = False) -> list[str]:
         for name in filenames:
             if name.lower().endswith(STATIC_EXTENSIONS):
                 files.append(os.path.join(root_dir, name))
-    return sorted(files)
+    if files:
+        return sorted(files)
+
+    # If user's Fondos/ is empty (e.g. fresh install), fall back to system/Plasma wallpaper paths.
+    if not vertical or not any(
+        name.lower().endswith(STATIC_EXTENSIONS)
+        for _r, _d, fns in os.walk(STATIC_DIR)
+        for name in fns
+    ):
+        return _collect_system_wallpapers(vertical=vertical)
+    return []
 
 
 def query_screens() -> list[dict[str, object]]:
@@ -343,6 +492,12 @@ def detect_status() -> dict[str, object]:
 
     apps_active = max(40, min(100, int(kread("kwinrulesrc", "bigdatadesk-kde-apps", "opacityactive", "90"))))
     blur_strength = max(1, min(15, int(kread("kwinrc", "Effect-better-blur-dx", "BlurStrength", "14"))))
+    cr_raw = kread("kwinrc", "Effect-better-blur-dx", "CornerRadius", "") or kread("darklyrc", "Common", "CornerRadius", "")
+    try:
+        cr_val = int(cr_raw) if cr_raw else int(state.get("corner_radius", 8))
+    except ValueError:
+        cr_val = 8
+    corner_radius = max(0, min(20, cr_val))
     cur_wm = kread("kwinrulesrc", "bigdatadesk-kde-apps", "wmclass", KDE_GLASS_WMCLASS_BASE)
     protect_text = bool(state.get("protect_text", "org.kde.kate" not in cur_wm and r"org\.kde\.kate" not in cur_wm))
     sync_panel = bool(state.get("sync_panel", False))
@@ -380,6 +535,7 @@ def detect_status() -> dict[str, object]:
         "transparency": transparency_mode,
         "opacity": ui_opacity,
         "blur": blur_strength,
+        "corner_radius": corner_radius,
         "protect_text": protect_text,
         "sync_panel": sync_panel,
         "panel_opacity": panel_opacity,
@@ -1005,24 +1161,124 @@ def _panel_colorizer_preset_path() -> str | None:
     return None
 
 
+def _is_pkg_installed(pkg: str, mgr: str) -> bool:
+    if mgr == "dnf":
+        return subprocess.run(["rpm", "-q", pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    if mgr == "pacman":
+        return subprocess.run(["pacman", "-Qq", pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    return False
+
+
+def _capture_panel_colorizer_backup_if_needed() -> None:
+    """Save live Panel Colorizer widget configs & panel opacity once before modifying them."""
+    backup_dir = os.path.expanduser("~/.local/share/bigdatadesk/backup-initial")
+    pc_backup = os.path.join(backup_dir, "panel-colorizer-backup.json")
+    if os.path.isfile(pc_backup):
+        return
+    os.makedirs(backup_dir, exist_ok=True)
+    js = """
+var ps = panels();
+var out = [];
+for (var i = 0; i < ps.length; i++) {
+    var p = ps[i];
+    var entry = {panel_idx: i, opacity: String(p.opacity || ""), widgets: []};
+    var ws = p.widgets();
+    for (var j = 0; j < ws.length; j++) {
+        var w = ws[j];
+        if (w.type !== "luisbocanegra.panel.colorizer") continue;
+        w.currentConfigGroup = ["General"];
+        entry.widgets.push({
+            id: w.id,
+            isEnabled: w.readConfig("isEnabled", true),
+            hideWidget: w.readConfig("hideWidget", false),
+            globalSettings: String(w.readConfig("globalSettings", "{}"))
+        });
+    }
+    out.push(entry);
+}
+print(JSON.stringify(out));
+"""
+    raw = run([qdbus_bin(), "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js])
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            with open(pc_backup, "w", encoding="utf-8") as f:
+                json.dump(parsed, f, indent=2)
+    except (json.JSONDecodeError, OSError):
+        pass
+
+
+def _record_panel_colorizer_inventory(installed_plasmoid: bool, new_pkgs: list[str]) -> None:
+    """Update BigDataDesk install-inventory.json and log with Panel Colorizer & build deps."""
+    share_dir = os.path.expanduser("~/.local/share/bigdatadesk")
+    backup_dir = os.path.join(share_dir, "backup-initial")
+    os.makedirs(backup_dir, exist_ok=True)
+    inv_path = os.path.join(backup_dir, "install-inventory.json")
+    try:
+        with open(inv_path, "r", encoding="utf-8") as f:
+            inv = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        inv = {"preexisting": {}, "installed_by_bigdatadesk": {}}
+
+    pre = inv.setdefault("preexisting", {})
+    inst = inv.setdefault("installed_by_bigdatadesk", {})
+    if installed_plasmoid and not pre.get("panel_colorizer", False):
+        inst["panel_colorizer"] = True
+    if new_pkgs:
+        cur_pkgs = list(inst.get("packages", []))
+        for p in new_pkgs:
+            if p not in cur_pkgs and p not in pre.get("packages", []):
+                cur_pkgs.append(p)
+        inst["packages"] = cur_pkgs
+
+    with open(inv_path, "w", encoding="utf-8") as f:
+        json.dump(inv, f, indent=2, ensure_ascii=False)
+
+    log_lines = [
+        "BigDataDesk — Registro de instalación y respaldo",
+        "================================================",
+        f"Ya instalado previamente -> paquetes: {', '.join(pre.get('packages', [])) or 'ninguno registrado'}",
+        f"Ya instalado previamente -> iconos: {', '.join(pre.get('icons', [])) or 'ninguno'}",
+        f"Ya instalado previamente -> Smart Video Wallpaper: {'sí' if pre.get('smart_video_wallpaper') else 'no'}",
+        f"Ya instalado previamente -> Panel Colorizer: {'sí' if pre.get('panel_colorizer') else 'no'}",
+        "",
+        f"Instalado por BigDataDesk -> paquetes: {', '.join(inst.get('packages', [])) or 'ninguno'}",
+        f"Instalado por BigDataDesk -> iconos: {', '.join(inst.get('icons', [])) or 'ninguno'}",
+        f"Instalado por BigDataDesk -> Smart Video Wallpaper: {'sí' if inst.get('smart_video_wallpaper') else 'no'}",
+        f"Instalado por BigDataDesk -> Panel Colorizer: {'sí' if inst.get('panel_colorizer') else 'no'}",
+    ]
+    log_txt = "\n".join(log_lines) + "\n"
+    for p in (os.path.join(backup_dir, "install-inventory.log"), os.path.join(share_dir, "last-install-inventory.log")):
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(log_txt)
+
+
 def install_and_setup_panel_colorizer() -> int:
     """Install Panel Colorizer (user-local) and apply opacity/blur without altering panel layout."""
-    if not _panel_colorizer_preset_path():
+    was_installed = _panel_colorizer_preset_path() is not None
+    _capture_panel_colorizer_backup_if_needed()
+    newly_installed_pkgs: list[str] = []
+
+    if not was_installed:
         need_deps = not shutil.which("cmake") or not os.path.isdir("/usr/share/ECM")
         if need_deps:
             if shutil.which("dnf"):
+                mgr = "dnf"
                 deps = [
                     "git", "cmake", "extra-cmake-modules", "libplasma-devel",
                     "qt6-qtbase-devel", "qt6-qtdeclarative-devel",
                     "layer-shell-qt-devel", "kf6-kcoreaddons-devel", "kf6-kconfig-devel",
                 ]
+                pre_missing = [d for d in deps if not _is_pkg_installed(d, mgr)]
                 rc = subprocess.run(["pkexec", "dnf", "install", "-y", *deps]).returncode
             elif shutil.which("pacman"):
+                mgr = "pacman"
                 deps = [
                     "git", "cmake", "extra-cmake-modules", "libplasma",
                     "qt6-base", "qt6-declarative", "layer-shell-qt",
                     "kcoreaddons", "kconfig",
                 ]
+                pre_missing = [d for d in deps if not _is_pkg_installed(d, mgr)]
                 rc = subprocess.run(["pkexec", "pacman", "-S", "--needed", "--noconfirm", *deps]).returncode
             else:
                 print("No se detectó dnf ni pacman para instalar dependencias.", file=sys.stderr)
@@ -1030,6 +1286,7 @@ def install_and_setup_panel_colorizer() -> int:
             if rc != 0:
                 print("Instalación de dependencias cancelada o fallida.", file=sys.stderr)
                 return 1
+            newly_installed_pkgs = [d for d in pre_missing if _is_pkg_installed(d, mgr)]
 
         cache_dir = os.path.expanduser("~/.cache/bigdatadesk-panel-colorizer")
         if os.path.isdir(os.path.join(cache_dir, ".git")):
@@ -1059,6 +1316,8 @@ def install_and_setup_panel_colorizer() -> int:
         run(["systemctl", "--user", "set-environment", f"QML_IMPORT_PATH={full_qml}"])
         run(["systemctl", "--user", "restart", "plasma-plasmashell.service"])
         time.sleep(2.5)
+
+    _record_panel_colorizer_inventory(installed_plasmoid=not was_installed, new_pkgs=newly_installed_pkgs)
 
     preset_path = _panel_colorizer_preset_path()
     if not preset_path:
@@ -1143,20 +1402,38 @@ BLUR_CLASSES_ALL = BLUR_CLASSES_BASE + "\norg.kde.kate\nkate\norg.kde.okular\nok
 
 def ensure_better_blur_defaults(protect_text: bool = True) -> None:
     """Ensure Better Blur DX static rules and contrast settings exist in kwinrc."""
+    state = load_state()
+    cur_cr = kread("kwinrc", "Effect-better-blur-dx", "CornerRadius", "") or str(state.get("corner_radius", 8))
     kwrite("kwinrc", "Plugins", "better_blur_dxEnabled", "true")
     kwrite("kwinrc", "Plugins", "blurEnabled", "false")
     kwrite("kwinrc", "Effect-better-blur-dx", "BlurDecorations", "true")
-    sync_panel = bool(load_state().get("sync_panel", False))
+    sync_panel = bool(state.get("sync_panel", False))
     kwrite("kwinrc", "Effect-better-blur-dx", "BlurDocks", "true" if sync_panel else "false")
     kwrite("kwinrc", "Effect-better-blur-dx", "BlurMenus", "true")
     kwrite("kwinrc", "Effect-better-blur-dx", "BlurMatching", "true")
     kwrite("kwinrc", "Effect-better-blur-dx", "BlurNonMatching", "false")
     kwrite("kwinrc", "Effect-better-blur-dx", "WindowClasses", BLUR_CLASSES_BASE if protect_text else BLUR_CLASSES_ALL)
-    kwrite("kwinrc", "Effect-better-blur-dx", "CornerRadius", "8")
+    kwrite("kwinrc", "Effect-better-blur-dx", "CornerRadius", str(cur_cr))
     kwrite("kwinrc", "Effect-better-blur-dx", "ForceContrastParams", "true")
     kwrite("kwinrc", "Effect-better-blur-dx", "Brightness", "82")
     kwrite("kwinrc", "Effect-better-blur-dx", "Contrast", "65")
     kwrite("kwinrc", "Effect-better-blur-dx", "Saturation", "115")
+
+
+def apply_corner_radius(radius: int) -> None:
+    """Apply window & widget corner radius (0..20 px) across Darkly and Better Blur DX."""
+    radius = max(0, min(20, radius))
+    ensure_better_blur_defaults(protect_text=bool(load_state().get("protect_text", True)))
+    kwrite("darklyrc", "Common", "CornerRadius", str(radius))
+    kwrite("darklyrc", "Windeco", "CornerRadius", str(radius))
+    kwrite("darklyrc", "Windeco", "OtherCornerRadius", str(radius))
+    kwrite("darklyrc", "Windeco", "RoundedCorners", "true" if radius > 0 else "false")
+    kwrite("kwinrc", "Effect-better-blur-dx", "CornerRadius", str(radius))
+    run(["dbus-send", "--type=signal", "/DarklyStyle", "org.kde.Darkly.Style.reparseConfiguration"])
+    run(["dbus-send", "--type=signal", "/DarklyDecoration", "org.kde.Darkly.Style.reparseConfiguration"])
+    run([qdbus_bin(), "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.reconfigureEffect", "better_blur_dx"])
+    run([qdbus_bin(), "org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"])
+    save_state({"corner_radius": radius})
 
 
 def apply_blur(strength: int) -> None:
@@ -1180,12 +1457,13 @@ def apply_transparency(mode: str) -> None:
 
 
 def apply_reset_visuals() -> None:
-    """Restore default crystal opacity (90%), blur strength (14), and Kate/Okular text protection."""
+    """Restore default crystal opacity (90%), blur strength (14), corner radius (8 px), and Kate/Okular text protection."""
     kwrite("kwinrc", "Plugins", "diminactiveEnabled", "false")
     run([qdbus_bin(), "org.kde.KWin", "/Effects", "org.kde.kwin.Effects.unloadEffect", "diminactive"])
     ensure_better_blur_defaults()
+    apply_corner_radius(8)
     apply_blur(14)
-    save_state({"protect_text": True, "opacity": 90})
+    save_state({"protect_text": True, "opacity": 90, "corner_radius": 8})
     apply_opacity(90)
 
 
@@ -1282,15 +1560,30 @@ def apply_static_for_screen(
     rotate_enabled: bool = False,
     rotate_minutes: int = 5,
     is_vertical: bool = False,
+    pool_images: list[str] | None = None,
 ) -> None:
     if rotate_enabled:
         if is_vertical and list_static_wallpapers(vertical=True):
-            slide_paths = [STATIC_VERT_DIR]
+            vert_imgs = list_static_wallpapers(vertical=True)
+            if any(p.startswith(os.path.abspath(STATIC_VERT_DIR) + os.sep) for p in vert_imgs):
+                slide_paths = [STATIC_VERT_DIR]
+            else:
+                slide_paths = sorted({os.path.dirname(p) for p in vert_imgs}) or [STATIC_VERT_DIR]
         else:
-            slide_paths = sorted(
+            user_subdirs = sorted(
                 d for d in glob.glob(os.path.join(STATIC_DIR, "*"))
                 if os.path.isdir(d) and os.path.basename(d) != "Vertical"
-            ) or [STATIC_DIR]
+            )
+            static_prefix = os.path.realpath(STATIC_DIR) + os.sep
+            in_static_dir = bool(pool_images) and any(
+                os.path.realpath(p).startswith(static_prefix) for p in pool_images
+            )
+            if in_static_dir:
+                slide_paths = user_subdirs or [STATIC_DIR]
+            elif pool_images:
+                slide_paths = sorted({os.path.dirname(p) for p in pool_images})
+            else:
+                slide_paths = discover_system_wallpaper_dirs() or [STATIC_DIR]
         interval_sec = max(1, rotate_minutes) * 60
         js = f"""
 var ds = desktops();
@@ -1541,7 +1834,7 @@ def set_static_wallpaper(target: str | None = None, delta: int = 0) -> None:
             idx = themed[0] if themed else 0
 
         chosen = images[idx]
-        apply_static_for_screen(sid, chosen, fill_mode, blur_bg, rot_on, rot_min, is_vert)
+        apply_static_for_screen(sid, chosen, fill_mode, blur_bg, rot_on, rot_min, is_vert, pool_images=images)
         updates[key] = chosen
         updates["last_static"] = chosen
 
@@ -1683,9 +1976,10 @@ def apply_update() -> int:
 
 
 def main(argv: list[str]) -> int:
+    ensure_media_dirs()
     if len(argv) < 2:
         print(
-            "Usage: bigdatadesk <status|theme|accent|icons|transparency|opacity|panel-opacity|blur|protect-text|sync-panel|install-panel-colorizer|pause-on-windows|use-optimized|optimize-videos|reset|monitor|dynamic-monitor|reload-colors|wallpaper|rotation|check-update|update>",
+            "Usage: bigdatadesk <status|theme|accent|icons|transparency|opacity|panel-opacity|blur|corner-radius|protect-text|sync-panel|install-panel-colorizer|pause-on-windows|use-optimized|optimize-videos|reset|monitor|dynamic-monitor|reload-colors|wallpaper|rotation|check-update|update>",
             file=sys.stderr,
         )
         return 1
@@ -1709,6 +2003,8 @@ def main(argv: list[str]) -> int:
         apply_panel_opacity(int(arg))
     elif cmd == "blur":
         apply_blur(int(arg))
+    elif cmd == "corner-radius":
+        apply_corner_radius(int(arg))
     elif cmd == "protect-text":
         if arg not in ("on", "off"):
             raise SystemExit(f"Unknown protect-text flag: {arg}")
